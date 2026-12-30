@@ -89,7 +89,7 @@ class CompactionConfig:
 
     enabled: bool = True
     # Fraction of the context budget that triggers automatic compaction.
-    threshold: float = 0.9
+    threshold: float = 0.25
     # Estimated tokens kept verbatim in the recent tail.
     keep_recent_tokens: int = 20_000
     # Summarizer input cap, in characters.
@@ -698,12 +698,34 @@ class CompactionEngine:
 
     # -- budget ------------------------------------------------------------
     @staticmethod
+    def trigger_tokens(
+        budget: int,
+        config: CompactionConfig,
+        *,
+        prune_at_tokens: int | None = None,
+    ) -> int:
+        """Estimated-token threshold where automatic compaction fires.
+
+        Scales with the active model's context window (``budget``). When replay
+        pruning would start clearing tool output earlier than
+        ``budget * threshold``, caps strictly below ``prune_at_tokens`` so
+        durable compaction summarizes older turns before pruning discards them.
+        """
+        if budget <= 0:
+            return 0
+        trigger = int(budget * float(config.threshold))
+        if prune_at_tokens is not None and int(prune_at_tokens) > 0:
+            trigger = min(trigger, max(1, int(prune_at_tokens) - 1))
+        return trigger
+
+    @staticmethod
     def should_compact(
         messages: Sequence[ChatMessage],
         budget: int,
         config: CompactionConfig,
         *,
         stored_tokens: int | None = None,
+        prune_at_tokens: int | None = None,
     ) -> bool:
         """Whether this turn should compact.
 
@@ -720,7 +742,9 @@ class CompactionEngine:
         used = sum(estimate_tokens(m.content) for m in messages)
         if stored_tokens is not None:
             used = max(used, int(stored_tokens))
-        return used >= int(budget * float(config.threshold))
+        return used >= CompactionEngine.trigger_tokens(
+            budget, config, prune_at_tokens=prune_at_tokens
+        )
 
     @staticmethod
     def _align(
@@ -1033,10 +1057,21 @@ class CompactionEngine:
         boundary_ids = [int(i) for i in message_ids[:split]]
         if not boundary_ids:
             return CompactionResult(False, reason="empty boundary", tokens_before=before)
+        upto_id = max(boundary_ids)
+        # Guard against duplicate boundaries when two turns compact the same
+        # span concurrently: boundaries must advance strictly monotonically.
+        current = await latest(conversation_id)
+        if current is not None and current.upto_message_id >= upto_id:
+            return CompactionResult(
+                False,
+                reason="already compacted up to this boundary",
+                tokens_before=before,
+                details=details,
+            )
         record_id = await save(
             conversation_id,
             summary,
-            max(boundary_ids),
+            upto_id,
             split,
             details,
         )
@@ -1044,7 +1079,7 @@ class CompactionEngine:
         return CompactionResult(
             True,
             summary=summary,
-            upto_message_id=max(boundary_ids),
+            upto_message_id=upto_id,
             messages_summarized=split,
             messages_kept=len(recent),
             messages_before=len(messages),

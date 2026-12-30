@@ -316,6 +316,39 @@ async def test_usage_groups_all_recorded_calls_without_limiting_totals(registry,
     assert usage.data["cost"] == 0.75
 
 
+async def test_usage_and_status_report_compaction_state(registry, app):
+    from leo.models import compaction
+
+    conversation_id = "conv-usage-compaction-532"
+    await db.execute(
+        "INSERT INTO conversations(id,channel,subject,created_at,updated_at) VALUES(?,?,?,?,?)",
+        (conversation_id, "cli", "operator", "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z"),
+    )
+    await db.execute(
+        "INSERT INTO messages(conversation_id,role,content,metadata,created_at) VALUES(?,?,?,?,?)",
+        (conversation_id, "user", "x" * 400, "{}", "2026-01-01T00:00:01Z"),
+    )
+
+    before_usage = await call(registry, app, "/usage", conversation_id=conversation_id)
+    before_status = await call(registry, app, "/status", conversation_id=conversation_id)
+    assert before_usage.data["compaction"]["context_tokens"] == 100
+    assert before_usage.data["compaction"]["trigger_tokens"] > 0
+    assert before_usage.data["compaction"]["last_compacted_at"] is None
+    assert "Compaction: 100 /" in before_usage.message
+    assert "last: never" in before_usage.message
+    assert before_status.data["compaction"]["context_tokens"] == 100
+    assert "compaction=100/" in before_status.message
+
+    await compaction.save(conversation_id, "Earlier summary.", 1, 1, {})
+    after_usage = await call(registry, app, "/usage", conversation_id=conversation_id)
+    after_status = await call(registry, app, "/status", conversation_id=conversation_id)
+    last_at = after_usage.data["compaction"]["last_compacted_at"]
+    assert last_at is not None
+    assert last_at in after_usage.message
+    assert after_status.data["compaction"]["last_compacted_at"] == last_at
+    assert f"last={last_at}" in after_status.message
+
+
 async def test_events_metrics_debug_insights_and_channels(registry, app):
     await call(registry, app, "/status")
     events = await call(registry, app, "/events")

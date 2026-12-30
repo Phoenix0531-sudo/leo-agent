@@ -243,11 +243,19 @@ async def status_command(ctx: CommandContext) -> CommandResult:
             }
         except Exception:  # status must survive a broken settings read
             reasoning = {}
+    compaction_info: dict[str, Any] = {}
+    compaction_fn = getattr(app, "compaction_status", None)
+    if callable(compaction_fn):
+        try:
+            compaction_info = await compaction_fn(ctx.conversation_id)
+        except Exception:  # status must survive a broken compaction read
+            compaction_info = {}
     data = {
         "health": health,
         "pending_approvals": len(pending),
         "model": {k: model.get(k) for k in ("status", "simulated", "default", "routable_live_providers") if k in model},
         "reasoning": reasoning,
+        "compaction": compaction_info,
     }
     message = (
         f"LEO {health.get('status', 'unknown')} (v{health.get('version', '?')}); "
@@ -261,6 +269,20 @@ async def status_command(ctx: CommandContext) -> CommandResult:
             f"; reasoning={reasoning.get('effort') or 'unset'}"
             f" ({reasoning.get('effort_source') or 'unset'}), display={display}"
         )
+    if compaction_info:
+        if not compaction_info.get("enabled", True):
+            message += "; compaction=off"
+        else:
+            trigger = int(compaction_info.get("trigger_tokens") or 0)
+            ctx_tokens = compaction_info.get("context_tokens")
+            last_at = compaction_info.get("last_compacted_at") or "never"
+            if ctx_tokens is not None:
+                message += (
+                    f"; compaction={int(ctx_tokens):,}/{trigger:,} tokens"
+                    f" (last={last_at})"
+                )
+            else:
+                message += f"; compaction trigger={trigger:,} tokens"
     return _summary(ctx, "status", message, data)
 
 
@@ -905,6 +927,26 @@ async def usage_command(ctx: CommandContext) -> CommandResult:
     if len(by_model) > 1:
         for (provider, model), (tokens_in, tokens_out, subtotal) in sorted(by_model.items()):
             message += f"\n{provider} / {model} · {tokens_in:,} in / {tokens_out:,} out · ${subtotal:,.2f}"
+    compaction_fn = getattr(ctx.app, "compaction_status", None)
+    if callable(compaction_fn):
+        try:
+            comp = await compaction_fn(ctx.conversation_id)
+        except Exception:  # usage must survive a broken compaction read
+            comp = {}
+        if comp:
+            data["compaction"] = comp
+            trigger = int(comp.get("trigger_tokens") or 0)
+            budget = int(comp.get("budget_tokens") or 0)
+            if not comp.get("enabled", True):
+                message += "\nCompaction: disabled"
+            elif comp.get("context_tokens") is not None:
+                last_at = comp.get("last_compacted_at") or "never"
+                message += (
+                    f"\nCompaction: {int(comp['context_tokens']):,} / {trigger:,} tokens "
+                    f"(window {budget:,}; last: {last_at})"
+                )
+            else:
+                message += f"\nCompaction: trigger {trigger:,} / {budget:,} tokens"
     return _summary(ctx, "usage", message, data)
 
 

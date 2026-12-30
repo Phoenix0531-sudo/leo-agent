@@ -479,7 +479,9 @@ class CompactionConfig(BaseModel):
 
     enabled: bool = True
     # Fraction of the context budget that triggers automatic compaction.
-    threshold: float = 0.9
+    # Kept below replay_pruning.clear_at_ratio (0.5) so durable compaction
+    # summarizes older turns before replay pruning discards them.
+    threshold: float = 0.25
     # Estimated tokens kept verbatim after the compacted boundary.
     keep_recent_tokens: int = 20_000
     # Character cap for the summarizer input, so one huge session cannot

@@ -2,9 +2,10 @@
 
 A conversation stores every tool result as a full ``messages`` row, and replay
 sent all of it back to the model: measured on the live database, tool output was
-~97% of replayed context. Auto-compaction is the only brake and it fires at 90%
-of the window, so ~720k tokens of mostly tool output piled up behind the last
-boundary without ever compacting.
+~97% of replayed context. Replay pruning complements auto-compaction (which
+summarizes durable history before pruning starts, at 25% of the window by
+default) by clearing bulky tool outputs if a single turn or disabled compaction
+pushes replayed text past the pruning threshold.
 
 **This layer only hard-clears.** Soft-trimming is already owned by
 ``ContextOptimizer._trim_tool_output``, which truncates every tool result over

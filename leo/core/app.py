@@ -13,6 +13,7 @@ import re
 import sys
 from collections import deque
 from collections.abc import Awaitable, Callable, Iterable, Mapping
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, AsyncIterator
@@ -522,6 +523,9 @@ class LeoApp:
         # no gateway adapter): drained before the completion notice so
         # the order progress -> completion always holds (#429).
         self._pending_compaction_progress: dict[str, list[str]] = {}
+        # Per-conversation lock + waiter count so concurrent turns cannot commit
+        # duplicate compaction boundaries and idle entries do not accumulate (#532).
+        self._compaction_locks: dict[str, list[Any]] = {}
         self._evolution_learning_lock = asyncio.Lock()
         self._evolution_learning_completed = 0
         self._evolution_learning_last_scan = 0
@@ -4734,7 +4738,7 @@ class LeoApp:
     # normally stops paging far earlier.
     CONVERSATION_HISTORY_HARD_ROW_CAP = 50_000
     # Replay may use at most this share of the model's context window. Keep it
-    # above the default compaction threshold (0.9) so compaction, not a silent
+    # above the default compaction threshold (0.25) so compaction, not a silent
     # row cut, is what bounds a long session.
     CONVERSATION_HISTORY_WINDOW_SHARE = 0.95
     # Compaction reads the whole durable span behind a boundary, bounded by rows
@@ -4753,7 +4757,7 @@ class LeoApp:
             return compaction.CompactionConfig()
         return compaction.CompactionConfig(
             enabled=bool(getattr(raw, "enabled", True)),
-            threshold=float(getattr(raw, "threshold", 0.9)),
+            threshold=float(getattr(raw, "threshold", 0.25)),
             keep_recent_tokens=int(getattr(raw, "keep_recent_tokens", 20_000)),
             summary_input_chars=int(getattr(raw, "summary_input_chars", 160_000)),
             corrective_attempts=int(getattr(raw, "corrective_attempts", 2)),
@@ -4846,13 +4850,20 @@ class LeoApp:
         )
         return await tool_payloads.restore_outputs(list(rows))
 
-    async def _stored_chars(self, conversation_id: str) -> int:
+    async def _stored_chars(
+        self,
+        conversation_id: str,
+        *,
+        boundary: compaction.CompactionRecord | None = None,
+        boundary_loaded: bool = False,
+    ) -> int:
         """Characters in the durable span behind the boundary, without reading it.
 
         A cheap pre-check so the per-turn path does not fetch the whole span just
         to learn it is far under the threshold.
         """
-        boundary = await compaction.latest(conversation_id)
+        if not boundary_loaded:
+            boundary = await compaction.latest(conversation_id)
         floor_id = boundary.upto_message_id if boundary is not None else 0
         row = await db.fetchone(
             "SELECT COALESCE(SUM(COALESCE(l.chars, LENGTH(content))), 0) AS chars FROM messages LEFT JOIN tool_payload_links l ON l.message_id=messages.id "
@@ -4862,89 +4873,94 @@ class LeoApp:
         return int(row["chars"] or 0) if row is not None else 0
 
     @staticmethod
+    def _window_has_boundary(
+        messages: list[ChatMessage], boundary: compaction.CompactionRecord
+    ) -> bool:
+        expected = compaction.CompactionEngine.summary_message(boundary).content
+        return any(
+            m.name == compaction.SUMMARY_NAME and m.content == expected
+            for m in messages
+        )
+
+    @staticmethod
     def _stored_tokens(rows: list[Any]) -> int:
         """Estimated tokens in durable rows (estimate only, never a tokenizer)."""
         return sum(estimate_tokens(str(row["content"] or "")) for row in rows)
 
-    async def _maybe_auto_compact(
+    @asynccontextmanager
+    async def _compaction_guard(self, conversation_id: str) -> AsyncIterator[None]:
+        locks = getattr(self, "_compaction_locks", None)
+        if locks is None:
+            locks = {}
+            self._compaction_locks = locks
+        entry = locks.get(conversation_id)
+        if entry is None:
+            entry = [asyncio.Lock(), 0]
+            locks[conversation_id] = entry
+        entry[1] += 1
+        try:
+            async with entry[0]:
+                yield
+        finally:
+            entry[1] -= 1
+            if entry[1] <= 0 and locks.get(conversation_id) is entry:
+                locks.pop(conversation_id, None)
+
+    def _prune_trigger_tokens(self, budget: int) -> int | None:
+        """Estimated tokens where replay pruning begins clearing old tool output."""
+        if self.__dict__.get("CONVERSATION_HISTORY_MAX_CHARS") is not None:
+            return None
+        cfg = getattr(getattr(self, "settings", None), "replay_pruning", None)
+        if cfg is None or not bool(getattr(cfg, "enabled", True)):
+            return None
+        ratio = float(getattr(cfg, "clear_at_ratio", DEFAULT_CLEAR_AT_RATIO))
+        if ratio <= 0:
+            return None
+        share = float(getattr(self, "CONVERSATION_HISTORY_WINDOW_SHARE", 0.95))
+        return max(1, int(budget * share * ratio))
+
+    async def compaction_status(
+        self, conversation_id: str | None = None
+    ) -> dict[str, Any]:
+        """Current compaction budget, trigger, context size and last commit time."""
+        budget = self._context_budget()
+        config = getattr(getattr(self, "compaction", None), "config", None)
+        if config is None:
+            config = self._compaction_config()
+        prune_at = self._prune_trigger_tokens(budget)
+        trigger = compaction.CompactionEngine.trigger_tokens(
+            budget, config, prune_at_tokens=prune_at
+        )
+        context_tokens: int | None = None
+        last_compacted_at: str | None = None
+        last_summarized = 0
+        if conversation_id:
+            stored_chars = await self._stored_chars(conversation_id)
+            context_tokens = math.ceil(stored_chars / CHARS_PER_TOKEN)
+            boundary = await compaction.latest(conversation_id)
+            if boundary is not None:
+                last_compacted_at = boundary.created_at
+                last_summarized = boundary.messages_summarized
+        return {
+            "enabled": bool(config.enabled),
+            "budget_tokens": budget,
+            "threshold": float(config.threshold),
+            "trigger_tokens": trigger,
+            "context_tokens": context_tokens,
+            "last_compacted_at": last_compacted_at,
+            "last_messages_summarized": last_summarized,
+        }
+
+    async def _rebuild_post_compaction_replay(
         self,
         conversation_id: str,
         messages: list[ChatMessage],
-        budget: int,
+        boundary: compaction.CompactionRecord,
         *,
         pending_user: ChatMessage | None = None,
         pending_user_id: int | None = None,
     ) -> list[ChatMessage]:
-        """Compact before a turn when stored history crosses the threshold.
-
-        The trigger is measured on the durable conversation behind the last
-        boundary, not on ``messages``: the replay window is hard-capped by rows
-        and characters, so a session can grow for days while its window stays
-        small and a window-based trigger never fires. Everything behind the
-        boundary is summarized with its row ids in lockstep; the current turn's
-        pending user message and the system prompt are carried through verbatim.
-        A failure never blocks the turn.
-        """
-        config = self.compaction.config
-        if not config.enabled:
-            return messages
-        # Cheap gate first: one aggregate query instead of fetching the span.
-        # Same characters/CHARS_PER_TOKEN estimate the engine uses, so the two
-        # cannot disagree about whether the threshold was crossed.
-        stored_chars = await self._stored_chars(conversation_id)
-        stored_tokens = math.ceil(stored_chars / CHARS_PER_TOKEN)
-        if stored_tokens < int(budget * float(config.threshold)):
-            return messages
-        rows = await self._compaction_rows(conversation_id)
-        if pending_user_id is not None:
-            rows = [row for row in rows if int(row["id"]) != int(pending_user_id)]
-        if not compaction.CompactionEngine.should_compact(
-            messages, budget, config, stored_tokens=self._stored_tokens(rows)
-        ):
-            return messages
-        if len(rows) < 3:
-            return messages
-        durable, message_ids = self._rows_to_messages_with_ids(list(rows))
-        progress_shown = False
-
-        async def _on_start() -> None:
-            nonlocal progress_shown
-            progress_shown = await self._announce_compaction_progress(
-                conversation_id
-            )
-
-        try:
-            result = await self.compaction.compact(
-                conversation_id,
-                durable,
-                provider=self._compaction_provider(),
-                budget=budget,
-                previous=await compaction.latest(conversation_id),
-                message_ids=message_ids,
-                on_start=_on_start,
-            )
-        except Exception as exc:  # noqa: BLE001 - maintenance must not break chat
-            _LOG.warning("auto-compaction failed", extra={"error": str(exc)[:200]})
-            if progress_shown:
-                await self._announce_compaction_failed(conversation_id)
-            return messages
-        if not result.ok:
-            _LOG.debug(
-                "auto-compaction skipped", extra={"reason": result.reason or "unknown"}
-            )
-            if progress_shown:
-                # The progress notice already claimed work; resolve it
-                # instead of leaving it standing (#429).
-                await self._announce_compaction_failed(conversation_id)
-            return messages
-        boundary = await compaction.latest(conversation_id)
-        if boundary is None:
-            if progress_shown:
-                await self._announce_compaction_failed(conversation_id)
-            return messages
-        # Rebuild from the durable rows that survived the boundary. The pending
-        # user row is excluded here and re-appended from memory so images and
-        # attachments survive (durable rows do not store image blocks).
+        """Rebuild replay messages from durable rows surviving ``boundary``."""
         post_rows = [
             row
             for row in await self._conversation_rows(conversation_id)
@@ -4970,16 +4986,142 @@ class LeoApp:
                 m.role == "user" and m.content == latest_user.content for m in replay
             ):
                 replay.append(latest_user)
-        _LOG.info(
-            "auto-compaction committed",
-            extra={
-                "conversation_id": conversation_id,
-                "summarized": result.messages_summarized,
-                "degraded": result.degraded,
-            },
-        )
-        await self._announce_compaction(conversation_id, result)
         return replay
+
+    async def _maybe_auto_compact(
+        self,
+        conversation_id: str,
+        messages: list[ChatMessage],
+        budget: int,
+        *,
+        pending_user: ChatMessage | None = None,
+        pending_user_id: int | None = None,
+    ) -> list[ChatMessage]:
+        """Compact before a turn when stored history crosses the threshold.
+
+        The trigger is measured on the durable conversation behind the last
+        boundary, scaled to the active model's window and capped below replay
+        pruning so older turns are summarized before pruning discards them.
+        A per-conversation lock and monotonic boundary check prevent duplicate
+        commits from concurrent turns. A failure never blocks the turn.
+        """
+        config = self.compaction.config
+        if not config.enabled:
+            return messages
+        prune_at = self._prune_trigger_tokens(budget)
+        trigger = compaction.CompactionEngine.trigger_tokens(
+            budget, config, prune_at_tokens=prune_at
+        )
+        prior_boundary = await compaction.latest(conversation_id)
+        if prior_boundary is not None and not self._window_has_boundary(
+            messages, prior_boundary
+        ):
+            return await self._rebuild_post_compaction_replay(
+                conversation_id,
+                messages,
+                prior_boundary,
+                pending_user=pending_user,
+                pending_user_id=pending_user_id,
+            )
+        # Cheap gate first: one aggregate query instead of fetching the span.
+        stored_chars = await self._stored_chars(
+            conversation_id, boundary=prior_boundary, boundary_loaded=True
+        )
+        stored_tokens = math.ceil(stored_chars / CHARS_PER_TOKEN)
+        if stored_tokens < trigger:
+            return messages
+        async with self._compaction_guard(conversation_id):
+            # Re-check inside the lock: if a concurrent turn just committed a
+            # newer boundary while we waited, reuse it instead of compacting a
+            # second time.
+            current_boundary = await compaction.latest(conversation_id)
+            if current_boundary is not None and (
+                prior_boundary is None
+                or current_boundary.id != prior_boundary.id
+                or not self._window_has_boundary(messages, current_boundary)
+            ):
+                return await self._rebuild_post_compaction_replay(
+                    conversation_id,
+                    messages,
+                    current_boundary,
+                    pending_user=pending_user,
+                    pending_user_id=pending_user_id,
+                )
+            stored_chars = await self._stored_chars(
+                conversation_id, boundary=current_boundary, boundary_loaded=True
+            )
+            stored_tokens = math.ceil(stored_chars / CHARS_PER_TOKEN)
+            if stored_tokens < trigger:
+                return messages
+            rows = await self._compaction_rows(conversation_id)
+            if pending_user_id is not None:
+                rows = [row for row in rows if int(row["id"]) != int(pending_user_id)]
+            if not compaction.CompactionEngine.should_compact(
+                messages,
+                budget,
+                config,
+                stored_tokens=self._stored_tokens(rows),
+                prune_at_tokens=prune_at,
+            ):
+                return messages
+            if len(rows) < 3:
+                return messages
+            durable, message_ids = self._rows_to_messages_with_ids(list(rows))
+            progress_shown = False
+
+            async def _on_start() -> None:
+                nonlocal progress_shown
+                progress_shown = await self._announce_compaction_progress(
+                    conversation_id
+                )
+
+            try:
+                result = await self.compaction.compact(
+                    conversation_id,
+                    durable,
+                    provider=self._compaction_provider(),
+                    budget=budget,
+                    previous=current_boundary,
+                    message_ids=message_ids,
+                    on_start=_on_start,
+                )
+            except Exception as exc:  # noqa: BLE001 - maintenance must not break chat
+                _LOG.warning("auto-compaction failed", extra={"error": str(exc)[:200]})
+                if progress_shown:
+                    await self._announce_compaction_failed(conversation_id)
+                return messages
+            if not result.ok:
+                _LOG.debug(
+                    "auto-compaction skipped",
+                    extra={"reason": result.reason or "unknown"},
+                )
+                if progress_shown:
+                    # The progress notice already claimed work; resolve it
+                    # instead of leaving it standing (#429).
+                    await self._announce_compaction_failed(conversation_id)
+                return messages
+            boundary = await compaction.latest(conversation_id)
+            if boundary is None:
+                if progress_shown:
+                    await self._announce_compaction_failed(conversation_id)
+                return messages
+            replay = await self._rebuild_post_compaction_replay(
+                conversation_id,
+                messages,
+                boundary,
+                pending_user=pending_user,
+                pending_user_id=pending_user_id,
+            )
+            _LOG.info(
+                "auto-compaction committed",
+                extra={
+                    "conversation_id": conversation_id,
+                    "summarized": result.messages_summarized,
+                    "degraded": result.degraded,
+                },
+            )
+            await self._announce_compaction(conversation_id, result)
+            return replay
 
     def _drain_compaction_notices(self, conversation_id: str) -> list[str]:
         pending = getattr(self, "_pending_compaction_notices", None)

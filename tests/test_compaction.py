@@ -783,3 +783,75 @@ async def test_memory_flush_has_no_conversation_id_and_dedupes(test_env):
     )
     assert again["memory_written"] == 0
     assert again["memory_skipped_duplicates"] > 0
+
+
+def test_trigger_tokens_scales_with_window_and_fires_before_pruning():
+    """#532: 128k and 1M windows get distinct triggers below replay pruning."""
+    default = CompactionConfig()
+    assert default.threshold == 0.25
+
+    small_prune = int(128_000 * 0.95 * 0.5)
+    large_prune = int(1_000_000 * 0.95 * 0.5)
+    small_trigger = CompactionEngine.trigger_tokens(
+        128_000, default, prune_at_tokens=small_prune
+    )
+    large_trigger = CompactionEngine.trigger_tokens(
+        1_000_000, default, prune_at_tokens=large_prune
+    )
+
+    assert small_trigger == 32_000
+    assert large_trigger == 250_000
+    assert small_trigger < large_trigger
+    assert small_trigger < small_prune
+    assert large_trigger < large_prune
+
+    # Even a legacy high threshold (0.9) is capped strictly below replay pruning.
+    legacy = CompactionConfig(threshold=0.9)
+    assert (
+        CompactionEngine.trigger_tokens(128_000, legacy, prune_at_tokens=small_prune)
+        == small_prune - 1
+    )
+    assert (
+        CompactionEngine.trigger_tokens(1_000_000, legacy, prune_at_tokens=large_prune)
+        == large_prune - 1
+    )
+    assert CompactionEngine.should_compact(
+        [ChatMessage(role="user", content="short")],
+        budget=1_000_000,
+        config=default,
+        stored_tokens=260_000,
+        prune_at_tokens=large_prune,
+    )
+    assert not CompactionEngine.should_compact(
+        [ChatMessage(role="user", content="short")],
+        budget=1_000_000,
+        config=default,
+        stored_tokens=100_000,
+        prune_at_tokens=large_prune,
+    )
+
+
+@pytest.mark.asyncio
+async def test_compact_refuses_duplicate_boundary_for_same_span(test_env):
+    """#532: committing the same upto_message_id twice stores one boundary."""
+    conversation_id = "conv-dedupe-532"
+    rows = [("user", f"turn {i} " + "x" * 120, None) for i in range(8)]
+    ids = await _seed(conversation_id, rows)
+    engine = CompactionEngine(CompactionConfig(keep_recent_tokens=20, memory_flush=False))
+    messages = [ChatMessage(role=role, content=text) for role, text, _ in rows]
+
+    first = await engine.compact(
+        conversation_id, messages, provider=FakeProvider(), budget=10_000, message_ids=ids
+    )
+    second = await engine.compact(
+        conversation_id, messages, provider=FakeProvider(), budget=10_000, message_ids=ids
+    )
+
+    assert first.ok
+    assert not second.ok
+    assert "already compacted" in (second.reason or "")
+    stored = await db.fetchall(
+        "SELECT id, upto_message_id FROM compactions WHERE conversation_id=?",
+        (conversation_id,),
+    )
+    assert len(stored) == 1

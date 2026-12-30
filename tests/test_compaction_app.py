@@ -830,3 +830,122 @@ async def test_compaction_progress_respects_notice_opt_out(app, monkeypatch):
 
     assert result and result[0].name == compaction.SUMMARY_NAME
     assert sent == []
+
+
+@pytest.mark.asyncio
+async def test_concurrent_auto_compaction_commits_single_boundary_and_notice(
+    app, monkeypatch
+):
+    """#532: two turns racing past the trigger produce one boundary and one notice."""
+    import asyncio
+    from leo.contracts import turn_context
+
+    conversation_id = "conv-concurrent-532"
+    await _conversation(app, conversation_id)
+    await _history(app, conversation_id, 20)
+    entered = asyncio.Event()
+    second_waiting = asyncio.Event()
+    release = asyncio.Event()
+    calls = 0
+
+    class SlowRouter(StubRouter):
+        async def complete(self, request):
+            nonlocal calls
+            calls += 1
+            entered.set()
+            await release.wait()
+            return await super().complete(request)
+
+    app.router = SlowRouter()
+    app.compaction.config = compaction.CompactionConfig(
+        keep_recent_tokens=50, memory_flush=False, threshold=0.0001
+    )
+    original_guard = app._compaction_guard
+    guard_entries = 0
+
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def tracked_guard(cid: str):
+        nonlocal guard_entries
+        guard_entries += 1
+        if guard_entries >= 2:
+            second_waiting.set()
+        async with original_guard(cid):
+            yield
+
+    monkeypatch.setattr(app, "_compaction_guard", tracked_guard)
+    sent: list[str] = []
+
+    async def fake_send(channel, target, text, **kwargs):
+        sent.append(text)
+        return {"success": True}
+
+    monkeypatch.setattr(app.gateway, "send", fake_send)
+    app.gateway.adapters["telegram"] = object()
+    window = await app._conversation_history(conversation_id)
+
+    async def run_turn():
+        with turn_context(_gateway_turn(conversation_id)):
+            return await app._maybe_auto_compact(conversation_id, window, budget=10_000)
+
+    first_task = asyncio.create_task(run_turn())
+    await entered.wait()
+    second_task = asyncio.create_task(run_turn())
+    await second_waiting.wait()
+    release.set()
+    first, second = await asyncio.gather(first_task, second_task)
+
+    assert calls == 1
+    assert first and first[0].name == compaction.SUMMARY_NAME
+    assert second and second[0].name == compaction.SUMMARY_NAME
+    # A third turn arriving with a stale pre-compaction window after commit
+    # also reuses the committed boundary without compacting again.
+    stale_after = await run_turn()
+    assert calls == 1
+    assert stale_after and stale_after[0].name == compaction.SUMMARY_NAME
+    rows = await db.fetchall(
+        "SELECT id FROM compactions WHERE conversation_id=?", (conversation_id,)
+    )
+    assert len(rows) == 1
+    assert sum(1 for msg in sent if "Conversation compacted." in msg) == 1
+
+
+@pytest.mark.asyncio
+async def test_auto_compaction_fires_before_pruning_on_small_and_large_windows(app):
+    """#532: default config compacts before replay pruning on 128k and 1M windows."""
+    assert app._prune_trigger_tokens(128_000) == int(128_000 * 0.95 * 0.5)
+    assert app._prune_trigger_tokens(1_000_000) == int(1_000_000 * 0.95 * 0.5)
+
+    for budget in (128_000, 1_000_000):
+        status_trigger = compaction.CompactionEngine.trigger_tokens(
+            budget, app._compaction_config(), prune_at_tokens=app._prune_trigger_tokens(budget)
+        )
+        assert status_trigger < app._prune_trigger_tokens(budget)
+
+    # Verify a conversation crossing the default 25% threshold on a 128k window
+    # compacts before replay pruning clears history, keeps recent turns verbatim,
+    # and replays the summary on the next turn.
+    conversation_id = "conv-window-128k-532"
+    await _conversation(app, conversation_id)
+    # 40 user+assistant turns: 40 user messages * ~3,530 chars ≈ 141k chars (~35k
+    # tokens), above 32,000 (25% of 128k) and below 60,800 (replay pruning at 47.5%).
+    await _history(app, conversation_id, 40, filler="payload " * 440)
+    await db.execute(
+        "INSERT INTO messages(conversation_id,role,content,metadata,created_at)"
+        " VALUES(?,?,?,?,?)",
+        (conversation_id, "user", "RECENT-VERBATIM-MARKER", "{}", "2026-01-01T00:01:00+00:00"),
+    )
+    app.router = StubRouter()
+    app.compaction.config = compaction.CompactionConfig(
+        keep_recent_tokens=500, memory_flush=False
+    )
+
+    window = await app._conversation_history(conversation_id)
+    result = await app._maybe_auto_compact(conversation_id, window, budget=128_000)
+
+    assert result and result[0].name == compaction.SUMMARY_NAME
+    assert any("RECENT-VERBATIM-MARKER" in m.content for m in result)
+    next_turn = await app._conversation_history(conversation_id)
+    assert next_turn and next_turn[0].name == compaction.SUMMARY_NAME
+    assert any("RECENT-VERBATIM-MARKER" in m.content for m in next_turn)
