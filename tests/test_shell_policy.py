@@ -1141,3 +1141,118 @@ def test_non_readonly_heredoc_reason_summarizes_script() -> None:
     assert "opaque target" not in sh_reason
     assert "bash inline heredoc script" in sh_reason
 
+
+def test_readonly_flags_and_literal_for_loop_do_not_ask() -> None:
+    """#545: read-only ls/grep -o loops over literal local paths stay LOW."""
+    settings = _settings()
+    root = str(settings.root)
+    repro = (
+        f"cd {root} && ls -lt --time-style=+%m-%d .leo/tmp/*.html .leo/*.html "
+        ".tmp/*.html desktop/startup/index.html 2>/dev/null | head; "
+        "for f in .leo/mepco_last.html .leo/tmp/how_leo_works.html "
+        ".leo/tmp/flow.html .leo/media/dark-s3.html; "
+        'do echo "== $f"; grep -o "<title>[^<]*</title>" "$f" | head -1; done'
+    )
+    for cfg in (settings, Settings()):
+        tier, reason = assess_command(repro, cfg)
+        assert tier is RiskLevel.LOW, (tier, reason)
+
+    for command in (
+        'grep -o "<title>[^<]*</title>" "$f"',
+        'grep -i "foo$" "$f"',
+        'rg -o "pattern" "$f"',
+        'ls -d "$f"',
+        'cut -d : -f 1 "$f"',
+        'sort -i "$f"',
+        'tree -d "$f"',
+        'find "$d" -name "*.html" -o -name "*.htm"',
+        'for d in sub1 sub2; do cd "$d" && ls -la; done',
+        'for d in repo1 repo2; do git -C "$d" status; done',
+    ):
+        tier, reason = assess_command(command, settings)
+        assert tier is RiskLevel.LOW, (command, tier, reason)
+
+    # Literal local loop variables also work for bounded local writes and
+    # workspace tools without escalating to HIGH.
+    for command in (
+        'for f in a.txt b.txt; do touch "$f"; done',
+        'for f in a.txt b.txt; do sed -i "s/x/y/" "${f}"; done',
+        'for f in a.txt b.txt; do cp "$f" "$f.bak"; done',
+        'for f in a.txt b.txt; do custom-dev-tool "$f"; done',
+        'for d in a b; do for f in x.txt y.txt; do touch "$d/$f"; done; done',
+    ):
+        tier, reason = assess_command(command, settings)
+        assert tier is RiskLevel.MEDIUM, (command, tier, reason)
+
+    # Credential files (including .env* globs) referenced in a loop still hit
+    # the credential boundary.
+    for command in (
+        'for f in .env; do cat "$f"; done',
+        'for f in .env*; do cat "$f"; done',
+    ):
+        tier, reason = assess_command(command, settings)
+        assert tier is RiskLevel.MEDIUM, (command, tier, reason)
+        assert "credential" in reason.lower(), (command, reason)
+
+
+def test_risky_computed_and_loop_paths_still_ask() -> None:
+    """#545: outside paths, destructive verbs, network writes, and dynamic vars stay HIGH."""
+    settings = _settings()
+    for command in (
+        # Real write flags on sort/tree/base64/find still check output paths.
+        "sort -o /etc/hosts a.txt",
+        "tree -o /etc/hosts",
+        "base64 -o /etc/hosts a.txt",
+        "find . -fprint /etc/hosts",
+        # Loop over outside-workspace or protected paths.
+        'for f in /etc/hosts; do touch "$f"; done',
+        'for f in ../outside.txt; do touch "$f"; done',
+        'for f in /etc/hosts; do cp a.txt "$f"; done',
+        'for f in /etc/passwd; do unknown-tool "$f"; done',
+        'for d in /etc; do cd "$d" && ls; done',
+        'for f in leo.yaml; do sed -i "s/a/b/" "$f"; done',
+        'for f in a.txt; do touch "$f/../../etc/hosts"; done',
+        # Destructive verbs and network writes inside loops.
+        'for f in a.txt b.txt; do rm -rf "$f"; done',
+        'for f in a.txt; do gh api --method POST repos/x/y/issues -f title="$f"; done',
+        'for f in a.txt; do ssh deploy@example.invalid "cat $f"; done',
+        # Non-literal loop lists (variables, substitutions, braces, globs),
+        # out-of-scope vars, mutations, shadowed nested loops, parameter
+        # expansion modifiers, flag-like items, and variable executables.
+        'for f in $FILES; do touch "$f"; done',
+        'for f in $(cat list.txt); do touch "$f"; done',
+        'for f in {/etc/hosts,a.txt}; do touch "$f"; done',
+        'for f in a{,/etc/hosts}; do touch "$f"; done',
+        'for f in .env*; do touch "$f"; done',
+        'for f in a.txt; do echo "$f"; done; touch "$f"',
+        'for f in a.txt; do f=/etc/hosts; touch "$f"; done',
+        'for f in a.txt; do f+=/../../etc/hosts; touch "$f"; done',
+        'for f in a.txt; do builtin export f=/etc/hosts; touch "$f"; done',
+        'for f in a.txt; do read f; touch "$f"; done',
+        'for f in a.txt; do IFS= read -r f < list.txt; touch "$f"; done',
+        'for f in a.txt; do LC_ALL=C mapfile -t f < list.txt; touch "$f"; done',
+        'for f in a.txt; do x=1 export f=/etc/hosts; touch "$f"; done',
+        'for f in a.txt; do IFS= getopts "a:" f; touch "$f"; done',
+        'for f in a.txt; do mapfile -t f < list.txt; touch "$f"; done',
+        'for f in a.txt; do readarray -t f < list.txt; touch "$f"; done',
+        'for f in a.txt; do getopts "a:" f; touch "$f"; done',
+        'for f in a.txt; do printf -v f /etc/hosts; touch "$f"; done',
+        'for f in a.txt; do declare -n r=f; r=/etc/hosts; touch "$f"; done',
+        'for f in a.txt; do typeset -n r=f; r=/etc/hosts; touch "$f"; done',
+        'declare -n r=f; for f in a.txt; do r=/etc/hosts; touch "$f"; done',
+        'for f in a.txt; do : "${f:=/etc/hosts}"; touch "$f"; done',
+        'g() { f=/etc/hosts; }; for f in a.txt; do g; touch "$f"; done',
+        'function g { f=/etc/hosts; }; for f in a.txt; do g; touch "$f"; done',
+        'for f in a.txt b.txt; do for f in /etc/hosts; do echo "$f"; done; touch "$f"; done',
+        'for f in a.txt; do for f; do touch "$f"; done; done',
+        'for f in a.txt; do select f in /etc/hosts; do touch "$f"; break; done; done',
+        'for f in a.txt; do while IFS= read -r f; do touch "$f"; done < list.txt; done',
+        'for f in a.txt; do if ! IFS= read -r f < list.txt; then touch "$f"; fi; done',
+        'for f in a.txt; do case x in x) f=/etc/hosts; esac; touch "$f"; done',
+        'for f in a.txt; do touch "${f:-/etc/hosts}"; done',
+        'for f in --force; do custom-dev-tool "$f"; done',
+        'for c in rm ls; do "$c" a.txt; done',
+    ):
+        tier, reason = assess_command(command, settings)
+        assert tier is RiskLevel.HIGH, (command, tier, reason)
+
