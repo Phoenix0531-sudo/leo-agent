@@ -52,6 +52,10 @@ jobs:
               return response.data;
             });
 
+            // Per-author merged-at timestamps, filled lazily below so
+            // several PRs from one author in a scan page the list once.
+            const mergedAtByAuthor = new Map();
+
             for (const pr of prs) {
               // Isolate per-PR failures: one bad entry (deleted author,
               // locked conversation, transient API error) must not abort
@@ -91,6 +95,42 @@ jobs:
                 continue;
               }
 
+              // Dynamic merged thank-you: only a first merged PR earns
+              // "now in the contributors list". Returning contributors
+              // get a count-aware message instead of the same line again.
+              // Count merges at or before THIS PR's merge time, from the
+              // pulls list rather than the search index: a scan-time
+              // search count gives two PRs merged in one interval the
+              // same ordinal, and index lag can miss a just-merged PR
+              // and mislabel a second merge as a first.
+              let mergedCount = 1;
+              if (!isWelcome) {
+                if (!mergedAtByAuthor.has(author)) {
+                  const all = await github.paginate(github.rest.pulls.list, {
+                    owner: context.repo.owner,
+                    repo: context.repo.repo,
+                    state: 'all',
+                    per_page: 100,
+                  });
+                  mergedAtByAuthor.set(author, all
+                    .filter((p) => p.user && p.user.login === author && p.merged_at)
+                    .map((p) => new Date(p.merged_at).getTime()));
+                }
+                const thisMerge = new Date(pr.merged_at).getTime();
+                mergedCount = Math.max(1, mergedAtByAuthor.get(author)
+                  .filter((t) => t <= thisMerge).length);
+              }
+              const ordinal = (n) => {
+                const s = ['th', 'st', 'nd', 'rd'];
+                const v = n % 100;
+                return n + (s[(v - 20) % 10] || s[v] || s[0]);
+              };
+              const returningLines = [
+                `That is your ${ordinal(mergedCount)} merged PR in LEO. Thank you for coming back, @${author}!`,
+                `Merged again. This is merged PR number ${mergedCount} from you, @${author} — appreciated.`,
+                `Another one in. ${mergedCount} merged PRs from you now, @${author}. Thanks for sticking with LEO.`,
+              ];
+
               const body = isWelcome
                 ? [
                     marker,
@@ -103,14 +143,21 @@ jobs:
                     '',
                     `If LEO is useful to you, starring the repo (${repoUrl}) helps other people find it. That is completely optional: it is not needed for review or merge. Once this PR is merged, you will appear in the contributors list automatically.`,
                   ].join('\n')
-                : [
-                    marker,
-                    `Merged. Thank you, @${author}!`,
-                    '',
-                    'You are now in the contributors list for LEO.',
-                    '',
-                    `If you enjoyed contributing, a star on the repo (${repoUrl}) or sharing it with someone who might find LEO useful helps the project grow. Entirely optional, and thanks again either way.`,
-                  ].join('\n');
+                : mergedCount <= 1
+                  ? [
+                      marker,
+                      `Merged. Thank you, @${author}!`,
+                      '',
+                      'You are now in the contributors list for LEO.',
+                      '',
+                      `If you enjoyed contributing, a star on the repo (${repoUrl}) or sharing it with someone who might find LEO useful helps the project grow. Entirely optional, and thanks again either way.`,
+                    ].join('\n')
+                  : [
+                      marker,
+                      returningLines[mergedCount % returningLines.length],
+                      '',
+                      'You will be credited with this PR in the next release notes.',
+                    ].join('\n');
 
               await github.rest.issues.createComment({
                 owner: context.repo.owner,
